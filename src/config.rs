@@ -3,8 +3,11 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Config {
     pub providers: BTreeMap<String, Provider>,
+    #[serde(default)]
+    pub max_steps: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]

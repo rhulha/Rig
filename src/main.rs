@@ -24,7 +24,8 @@ Options:
   --provider <name>   provider from models.json (default: first with models)
   --model <id>        model id (default: first model of the provider)
   --effort <level>    reasoning effort, if the model declares support
-  --max-steps <n>     tool-call rounds before giving up (default: 12)
+  --max-steps <n>     tool-call rounds before giving up (default: maxSteps
+                      from models.json, else 12)
   --prompt-file <path>
                       read the prompt from a file; a prompt given on the
                       command line is appended to it
@@ -49,7 +50,7 @@ struct Args {
     provider: Option<String>,
     model: Option<String>,
     effort: Option<String>,
-    max_steps: usize,
+    max_steps: Option<usize>,
     list: bool,
     serve: bool,
     prompt: String,
@@ -61,7 +62,7 @@ fn parse_args() -> Result<Option<Args>, String> {
         provider: None,
         model: None,
         effort: None,
-        max_steps: 12,
+        max_steps: None,
         list: false,
         serve: false,
         prompt: String::new(),
@@ -84,9 +85,11 @@ fn parse_args() -> Result<Option<Args>, String> {
             "--effort" => args.effort = Some(value("--effort")?),
             "--prompt-file" => prompt_file = Some(PathBuf::from(value("--prompt-file")?)),
             "--max-steps" => {
-                args.max_steps = value("--max-steps")?
-                    .parse()
-                    .map_err(|_| "--max-steps needs a number".to_string())?
+                args.max_steps = Some(
+                    value("--max-steps")?
+                        .parse()
+                        .map_err(|_| "--max-steps needs a number".to_string())?,
+                )
             }
             other if other.starts_with("--") => return Err(format!("unknown option '{other}'")),
             other => rest.push(other.to_string()),
@@ -126,6 +129,7 @@ fn run() -> Result<(), String> {
         config.resolve(args.provider.as_deref(), args.model.as_deref())?;
     eprintln!("[{provider_name}/{}]", model.id);
 
+    let max_steps = args.max_steps.or(config.max_steps).unwrap_or(12);
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
 
     if args.serve {
@@ -136,20 +140,26 @@ fn run() -> Result<(), String> {
     let client = chat::Client::new(provider, model, args.effort)?;
     let tool_schemas = tools::schemas();
 
-    let mut messages = vec![json!({
-        "role": "system",
-        "content": format!(
-            "You are a command-line assistant with access to the local filesystem              through the provided tools. The working directory is {}.              Use the tools to check facts instead of guessing, and read a file before              editing it so your edits match it exactly. Answer concisely.",
-            cwd.display()
-        ),
-    })];
+    let mut system = format!(
+        "You are a command-line assistant with access to the local filesystem              through the provided tools. The working directory is {}.              Use the tools to check facts instead of guessing, and read a file before              editing it so your edits match it exactly. Answer concisely.",
+        cwd.display()
+    );
+    if args.serve {
+        system.push_str(&format!(
+            " The working directory is also served read-only over HTTP at \
+             http://127.0.0.1:{}/, so web_fetch can load pages from it.",
+            server::PORT
+        ));
+    }
+
+    let mut messages = vec![json!({ "role": "system", "content": system })];
 
     if args.prompt.is_empty() {
-        return interactive(&client, &mut messages, &tool_schemas, args.max_steps);
+        return interactive(&client, &mut messages, &tool_schemas, max_steps);
     }
 
     messages.push(json!({ "role": "user", "content": args.prompt }));
-    println!("{}", turn(&client, &mut messages, &tool_schemas, args.max_steps)?);
+    println!("{}", turn(&client, &mut messages, &tool_schemas, max_steps)?);
     Ok(())
 }
 
@@ -224,7 +234,20 @@ fn turn(
         }
     }
 
-    Err(format!("gave up after {max_steps} tool rounds"))
+    // Tools stay declared because Anthropic rejects a history containing tool
+    // calls without them; the instruction alone asks the model to stop.
+    eprintln!("  (tool budget of {max_steps} rounds used up, asking for an answer)");
+    messages.push(json!({
+        "role": "user",
+        "content": "You have used up your tool budget. Do not call any more tools. \
+                    Answer now using what you have gathered so far.",
+    }));
+    let (raw, assistant) = client.complete(messages, tool_schemas)?;
+    messages.push(raw);
+    if !assistant.tool_calls.is_empty() {
+        return Err(format!("gave up after {max_steps} tool rounds"));
+    }
+    Ok(assistant.content.unwrap_or_default().trim().to_string())
 }
 
 /// One-line summary of a tool call's arguments. Values are clipped so that a
